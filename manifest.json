@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "desk.swapkvm",
+  "name": "Omarchy SwapKVM",
+  "version": "0.1.0",
+  "author": "hudrucan",
+  "description": "Switch a monitor, mouse and keyboard between Omarchy and a Mac.",
+  "license": "MIT",
+  "icon": "assets/icon.svg",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "SwapKVM",
+    "description": "Check devices and switch them to the Mac.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

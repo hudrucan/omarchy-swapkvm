@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+
+if ! git rev-parse --verify HEAD >/dev/null 2>&1 || [[ -n $(git status --porcelain) ]]; then
+  echo "install-local: use a clean, committed checkout" >&2
+  exit 1
+fi
+
+./validate
+exec omarchy plugin add "$PWD" --enable --yes

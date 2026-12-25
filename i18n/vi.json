@@ -1,0 +1,19 @@
+{
+  "tooltip": "SwapKVM",
+  "row.monitor": "Màn hình: %1",
+  "row.mouse": "Chuột: %1",
+  "row.keyboard": "Bàn phím: %1",
+  "status.unknown": "Chưa rõ",
+  "status.reading": "Đang đọc…",
+  "status.error": "Không đọc được trạng thái: %1",
+  "device.connected": "Đang kết nối với Omarchy",
+  "device.disconnected": "Không kết nối với Omarchy",
+  "monitor.omarchy": "Omarchy",
+  "monitor.mac": "Mac",
+  "monitor.other": "Nguồn vào khác",
+  "monitor.unknown": "Chưa rõ",
+  "switch.mac": "Chuyển sang Mac",
+  "switch.running": "Đang chuyển sang Mac…",
+  "switch.error": "Chuyển thiết bị thất bại: %1",
+  "error.unknown": "Không có thông tin chi tiết"
+}

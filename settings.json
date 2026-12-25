@@ -1,0 +1,11 @@
+{
+  "connector": "HDMI-A-1",
+  "ddc_bus": 3,
+  "omarchy_source": "0x11",
+  "mac_source": "0x12",
+  "mouse_name": "MX Anywhere 3",
+  "mouse_feature_index": 10,
+  "keyboard_name": "MX Keys Mini",
+  "keyboard_feature_index": 9,
+  "mac_channel": 1
+}

@@ -1,0 +1,19 @@
+{
+  "tooltip": "SwapKVM",
+  "row.monitor": "Monitor: %1",
+  "row.mouse": "Mouse: %1",
+  "row.keyboard": "Keyboard: %1",
+  "status.unknown": "Unknown",
+  "status.reading": "Reading…",
+  "status.error": "Couldn’t read status: %1",
+  "device.connected": "Connected to Omarchy",
+  "device.disconnected": "Disconnected from Omarchy",
+  "monitor.omarchy": "Omarchy",
+  "monitor.mac": "Mac",
+  "monitor.other": "Other input",
+  "monitor.unknown": "Unknown",
+  "switch.mac": "Switch to Mac",
+  "switch.running": "Switching to Mac…",
+  "switch.error": "Switch failed: %1",
+  "error.unknown": "No details available"
+}

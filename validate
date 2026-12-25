@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+
+python3 -B -m unittest discover -s tests
+omarchy plugin validate .
+
+imports=$(mktemp -d .validate.XXXXXX)
+trap 'rm -rf -- "$imports"' EXIT
+ln -s "${OMARCHY_PATH:-/usr/share/omarchy}/shell" "$imports/qs"
+/usr/lib/qt6/bin/qmllint --max-warnings 0 -I "$imports" BarWidget.qml

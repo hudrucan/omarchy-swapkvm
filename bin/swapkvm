@@ -1,0 +1,381 @@
+#!/usr/bin/python3 -I
+"""Usage: swapkvm {mac|omarchy|check|status --json}"""
+
+import fcntl
+from html import escape
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+
+DEFAULTS = Path(__file__).resolve().parents[1] / "settings.json"
+DRM = Path("/sys/class/drm")
+RUNTIME = Path(f"/run/user/{os.getuid()}")
+ROLES = ("mouse", "keyboard")
+CHAR = "org.bluez.GattCharacteristic1"
+LOGI_UUID = "00010001-0000-1000-8000-011f2000046d"
+MONITOR_NAME = "ViewSonic"  # Legacy name in the Mac-facing check output.
+TRIES = 3
+
+
+class SwapError(Exception):
+    pass
+
+
+def read_settings(path):
+    with path.open(encoding="utf-8") as file:
+        raw = file.read(4097)
+    if len(raw) > 4096:
+        raise SwapError(f"{path}: settings exceed 4096 characters")
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise SwapError(f"{path}: {error}") from error
+    if not isinstance(data, dict):
+        raise SwapError(f"{path}: expected a JSON object")
+    return data
+
+
+def load_settings():
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    path = config_home / "omarchy" / "swapkvm.json"
+    settings = read_settings(DEFAULTS)
+    try:
+        overrides = read_settings(path)
+    except FileNotFoundError:
+        overrides = {}
+    unknown = overrides.keys() - settings.keys()
+    if unknown:
+        raise SwapError(f"{path}: unknown settings: {', '.join(sorted(unknown))}")
+    settings.update(overrides)
+
+    connector = settings["connector"]
+    if not isinstance(connector, str) or not re.fullmatch(
+        r"(?:card[0-9]+-)?[A-Za-z][A-Za-z0-9-]{0,31}-[0-9]+", connector
+    ):
+        raise SwapError("connector must be a DRM connector name, e.g. HDMI-A-1")
+
+    for key in ("omarchy_source", "mac_source"):
+        source = settings[key]
+        if not isinstance(source, str) or not re.fullmatch(r"0x[0-9a-f]{2}", source, re.I):
+            raise SwapError(f"{key} must be a hexadecimal byte, e.g. 0x11")
+        settings[key] = int(source, 16)
+        if settings[key] == 0:
+            raise SwapError(f"{key} must be nonzero")
+    if settings["omarchy_source"] == settings["mac_source"]:
+        raise SwapError("omarchy_source and mac_source must differ")
+
+    for role in ROLES:
+        name = settings[f"{role}_name"]
+        if (not isinstance(name, str) or not 1 <= len(name) <= 128
+                or name != name.strip() or not name.isprintable()):
+            raise SwapError(f"{role}_name must be a nonempty, printable Bluetooth device name")
+    if settings["mouse_name"] == settings["keyboard_name"]:
+        raise SwapError("mouse_name and keyboard_name must differ")
+
+    limits = {"ddc_bus": (0, 2**31 - 1), "mac_channel": (1, 3)}
+    limits.update({f"{role}_feature_index": (1, 255) for role in ROLES})
+    for key, (minimum, maximum) in limits.items():
+        value = settings[key]
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise SwapError(f"{key} must be an integer from {minimum} to {maximum}")
+    return settings
+
+
+def run(command, **kwargs):
+    try:
+        return subprocess.run(command, timeout=10, capture_output=True, text=True, **kwargs)
+    except subprocess.TimeoutExpired as error:
+        raise SwapError(f"{command[0]}: timed out") from error
+    except OSError as error:
+        raise SwapError(f"{command[0]}: {error.strerror}") from error
+
+
+def require_success(result, label):
+    if result.returncode != 0:
+        details = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+        raise SwapError(f"{label}: {details}")
+
+
+def bluez(path, interface, method, args=None):
+    try:
+        from gi.repository import Gio, GLib
+    except ImportError as error:
+        raise SwapError("BlueZ: Python GObject bindings are unavailable") from error
+
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        return bus.call_sync("org.bluez", path, interface, method, args, None, 0, 5000, None)
+    except GLib.Error as error:
+        raise SwapError(f"BlueZ {method}: {error.message}") from error
+
+
+def report(error):
+    print(error, file=sys.stderr)
+
+
+class SwapKVM:
+    def __init__(self, settings):
+        self.settings = settings
+        self.devices = {
+            settings[f"{role}_name"]: settings[f"{role}_feature_index"] for role in ROLES
+        }
+        self.sources = {host: settings[f"{host}_source"] for host in ("omarchy", "mac")}
+
+    def connector_path(self):
+        connector = self.settings["connector"]
+        pattern = connector if re.match(r"card[0-9]+-", connector) else f"card[0-9]*-{connector}"
+        paths = list(DRM.glob(pattern))
+        if len(paths) != 1:
+            reason = "not found" if not paths else "ambiguous; specify its card prefix"
+            raise SwapError(f"DRM connector {connector}: {reason}")
+        return paths[0]
+
+    def require_enabled(self):
+        path = self.connector_path()
+        if (path / "enabled").read_text().strip() != "enabled":
+            raise SwapError(f"{self.settings['connector']} is disabled (for example, by an RDP session)")
+        return path
+
+    def ddc(self, *args):
+        bus = self.settings["ddc_bus"]
+        result = run(["ddcutil", "--bus", str(bus), *args])
+        operation = args[1] if args[0] == "--noverify" else args[0]
+        require_success(result, f"ddcutil {operation} (bus {bus})")
+        return result.stdout
+
+    def set_source(self, target):
+        self.ddc("--noverify", "setvcp", "60", f"0x{self.sources[target]:02x}")
+
+    def read_source(self):
+        output = self.ddc("getvcp", "60")
+        match = re.search(r"\bsl=0x([0-9a-f]{2})\b", output, re.I)
+        if not match:
+            raise SwapError("ddcutil getvcp: could not read the input source (VCP 60)")
+        return int(match[1], 16)
+
+    def connected(self):
+        """Map locally connected device names to their HID++ paths, if resolved."""
+        result = bluez("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")
+        objects = result.unpack()[0]
+        names = {}
+        for path, interfaces in objects.items():
+            device = interfaces.get("org.bluez.Device1", {})
+            if device.get("Connected") and device.get("Name") in self.devices:
+                names[path] = device["Name"]
+        found = dict.fromkeys(names.values())
+        for path, interfaces in objects.items():
+            device_path = path.split("/service", 1)[0]
+            if device_path in names and interfaces.get(CHAR, {}).get("UUID") == LOGI_UUID:
+                found[names[device_path]] = path
+        return found
+
+    def send_to_mac(self, name, path):
+        if path is None:
+            raise SwapError("HID++ characteristic is not ready")
+        from gi.repository import GLib
+
+        message = bytes([self.devices[name], 0x1A, self.settings["mac_channel"] - 1])
+        options = {"type": GLib.Variant("s", "command")}
+        bluez(path, CHAR, "WriteValue", GLib.Variant("(aya{sv})", (message.ljust(18, b"\0"), options)))
+
+    def to_mac(self):
+        self.require_enabled()
+        here = self.connected()
+        pending = [name for name in self.devices if name in here]
+        if not pending:
+            raise SwapError("mouse and keyboard are not connected here, nothing to switch")
+        for name in self.devices:
+            if name not in here:
+                report(f"{name}: not connected here, skipped")
+
+        time.sleep(0.5)  # Give the user time to release the hotkey.
+        screen = False
+        screen_error = None
+        device_errors = {}
+        for _ in range(TRIES):
+            if not screen:
+                try:
+                    self.set_source("mac")
+                except SwapError as error:
+                    screen_error = error
+            here = self.connected()
+            for name in pending:
+                if name in here:
+                    try:
+                        self.send_to_mac(name, here[name])
+                    except SwapError as error:
+                        device_errors[name] = error
+                    else:
+                        device_errors.pop(name, None)
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                time.sleep(0.3)
+                if not screen:
+                    try:
+                        screen = self.read_source() == self.sources["mac"]
+                    except SwapError as error:
+                        screen_error = error
+                here = self.connected()
+                pending = [name for name in pending if name in here]
+                if screen and not pending:
+                    return
+
+        stuck = list(pending) if screen else [MONITOR_NAME, *pending]
+        details = [f"still here: {', '.join(stuck)}"]
+        if not screen and screen_error:
+            details.append(str(screen_error))
+        details.extend(f"{name}: {device_errors[name]}" for name in pending if name in device_errors)
+        raise SwapError("\n".join(details))
+
+    def to_omarchy(self):
+        dpms = self.require_enabled() / "dpms"
+        mode = dpms.read_text().strip()
+        if mode in ("Off", "Standby", "Suspend"):
+            self.wake_display()
+            deadline = time.monotonic() + 3
+            while dpms.read_text().strip() != "On" and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if dpms.read_text().strip() != "On":
+                raise SwapError(f"{self.settings['connector']} did not wake")
+            time.sleep(1.5)  # The monitor needs an active signal before switching.
+        elif mode != "On":
+            raise SwapError(f"{self.settings['connector']}: unexpected DPMS state {mode!r}")
+        self.set_source("omarchy")
+
+    def wake_display(self):
+        env = os.environ.copy()
+        if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            directory = RUNTIME / "hypr"
+            try:
+                instance = max(directory.glob("*/.socket.sock"), key=lambda path: path.stat().st_mtime)
+            except ValueError as error:
+                raise SwapError("cannot wake the display: no running Hyprland session") from error
+            env["HYPRLAND_INSTANCE_SIGNATURE"] = instance.parent.name
+        result = run(
+            ["hyprctl", "dispatch", 'hl.dsp.dpms({ action = "on" })'], env=env
+        )
+        require_success(result, "hyprctl DPMS")
+
+    def recover_monitor(self):
+        self.require_enabled()
+        try:
+            on_omarchy = self.read_source() == self.sources["omarchy"]
+        except SwapError:
+            on_omarchy = False
+        if on_omarchy:
+            return False
+        self.to_omarchy()
+        return True
+
+    def check(self, monitor_restored, recovery_error):
+        errors = {} if recovery_error is None else {str(recovery_error): None}
+        if monitor_restored:
+            time.sleep(0.5)
+
+        deadline = time.monotonic() + 4
+        while True:
+            try:
+                here = self.connected()
+            except SwapError as error:
+                errors[str(error)] = None
+                here = {}
+                break
+            if all(name in here for name in self.devices) or time.monotonic() > deadline:
+                break
+            time.sleep(0.3)
+        missing = [name for name in self.devices if name not in here]
+
+        try:
+            self.require_enabled()
+            on_omarchy = self.read_source() == self.sources["omarchy"]
+        except (SwapError, OSError) as error:
+            errors[str(error)] = None
+            on_omarchy = False
+        if not on_omarchy:
+            missing.insert(0, MONITOR_NAME)
+        for error in errors:
+            report(error)
+        print(", ".join(missing))
+        return 1 if missing else 0
+
+    def status(self, monitor_only):
+        result = {
+            "devices": {role: {"name": self.settings[f"{role}_name"]} for role in ROLES},
+            "monitor": {"host": "unknown", "source": None},
+            "errors": {},
+        }
+        if not monitor_only:
+            try:
+                here = self.connected()
+            except SwapError as error:
+                result["errors"]["bluetooth"] = str(error)
+                here = None
+            for device in result["devices"].values():
+                device["connected"] = None if here is None else device["name"] in here
+        try:
+            self.require_enabled()
+            source = self.read_source()
+        except (SwapError, OSError) as error:
+            result["errors"]["monitor"] = str(error)
+        else:
+            host = next((host for host, value in self.sources.items() if value == source), "other")
+            result["monitor"] = {"host": host, "source": f"0x{source:02x}"}
+        return result
+
+
+def switch(kvm, action):
+    monitor_restored = False
+    recovery_error = None
+    with (RUNTIME / "swapkvm.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            if action != "check":
+                raise SwapError("already switching") from error
+        else:
+            if action == "check":
+                try:
+                    monitor_restored = kvm.recover_monitor()
+                except (SwapError, OSError) as error:
+                    recovery_error = error
+            elif action == "mac":
+                kvm.to_mac()
+            else:
+                kvm.to_omarchy()
+    if action == "check":
+        return kvm.check(monitor_restored, recovery_error)
+    return 0
+
+
+def main(args):
+    status = args in (["status", "--json"], ["status", "--json", "--monitor-only"])
+    if not status and args not in (["mac"], ["omarchy"], ["check"]):
+        report(__doc__)
+        return 1
+    try:
+        kvm = SwapKVM(load_settings())
+        if status:
+            result = kvm.status(monitor_only="--monitor-only" in args)
+            print(json.dumps(result))
+            return 1 if result["errors"] else 0
+        return switch(kvm, args[0])
+    except (SwapError, OSError, UnicodeError) as error:
+        if status:
+            print(json.dumps({"errors": {"settings": str(error)}}))
+        else:
+            report(error)
+        if args == ["mac"] and str(error) != "already switching":
+            try:
+                run(["notify-send", "--", "SwapKVM", escape(" ".join(str(error).split()))])
+            except SwapError:
+                pass
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
