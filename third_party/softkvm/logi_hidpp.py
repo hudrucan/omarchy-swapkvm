@@ -12,9 +12,11 @@ Supports:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import ctypes
 import ctypes.util
+import fcntl
 import json
 import os
 import pathlib
@@ -332,8 +334,12 @@ class HIDPPDevice:
     def get_feature_index(self, feature_id: int) -> Optional[int]:
         params = bytes([(feature_id >> 8) & 0xFF, feature_id & 0xFF])
         resp = self.send_and_recv(0x00, 0x00, params=params, expect_reply=True)
-        if not resp or len(resp) < 5 or resp[2] == 0x8F:
-            return None
+        if resp is None:
+            resp = self.send_and_recv(0x00, 0x00, params=params, expect_reply=True)
+        if resp is None:
+            raise TimeoutError(f"HID++ feature 0x{feature_id:04X} lookup timed out")
+        if len(resp) < 5 or resp[2] == 0x8F:
+            raise OSError(f"HID++ feature 0x{feature_id:04X} lookup failed: {resp.hex(' ')}")
         idx = resp[4]
         return idx if idx != 0 else None
 
@@ -439,6 +445,8 @@ def probe_devices(name_filter: Optional[str] = None) -> List[LogiDeviceInfo]:
 # Karabiner-Elements temporary yield-and-restore (for BLE 0xE00002C5 locks)
 # ---------------------------------------------------------------------------
 KARABINER_CFG = pathlib.Path.home() / ".config" / "karabiner" / "karabiner.json"
+STATE_DIR = pathlib.Path.home() / ".local" / "state" / "swapkvm"
+KARABINER_RECOVERY = STATE_DIR / "karabiner-recovery.json"
 
 
 def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
@@ -456,12 +464,46 @@ def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
         raise
 
 
+def _karabiner_devices(cfg):
+    for profile in cfg.get("profiles", []):
+        for device in profile.get("devices", []):
+            yield [profile.get("name"), device.get("identifiers", {})], device
+
+
+def _restore_karabiner() -> None:
+    try:
+        journal = KARABINER_RECOVERY.read_bytes()
+    except FileNotFoundError:
+        return
+
+    try:
+        recovery = json.loads(journal)
+        current = KARABINER_CFG.read_bytes()
+        original = base64.b64decode(recovery["original"], validate=True)
+        yielded = base64.b64decode(recovery["yielded"], validate=True)
+        if current == yielded:
+            _atomic_write_bytes(KARABINER_CFG, original)
+        elif current != original:
+            cfg = json.loads(current)
+            devices = list(_karabiner_devices(cfg))
+            changed = False
+            for key in recovery["devices"]:
+                matches = [device for identity, device in devices if identity == key]
+                if len(matches) > 1:
+                    raise ValueError(f"ambiguous Karabiner device in profile {key[0]!r}")
+                if matches and matches[0].get("ignore") is True:
+                    matches[0]["ignore"] = False
+                    changed = True
+            if changed:
+                _atomic_write_bytes(KARABINER_CFG, json.dumps(cfg, indent=4).encode("utf-8"))
+        KARABINER_RECOVERY.unlink()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise RuntimeError(f"could not restore Karabiner configuration: {exc}") from exc
+
+
 @contextlib.contextmanager
 def _yield_karabiner_device(vendor_id: int, product_id: int) -> Iterator[bool]:
-    """Temporarily set ignore=true for (vendor_id, product_id) in karabiner.json,
-    then unconditionally restore the exact original bytes on exit.
-    Yields True if a Karabiner entry was temporarily ignored, else False.
-    """
+    """Temporarily set ignore=true for matching Karabiner entries."""
     if not KARABINER_CFG.is_file():
         yield False
         return
@@ -473,29 +515,37 @@ def _yield_karabiner_device(vendor_id: int, product_id: int) -> Iterator[bool]:
         yield False
         return
 
-    changed = False
-    for prof in cfg.get("profiles", []):
-        for dev in prof.get("devices", []):
-            ident = dev.get("identifiers", {})
-            if (
-                ident.get("vendor_id") == vendor_id
-                and ident.get("product_id") == product_id
-                and dev.get("ignore") is False
-            ):
-                dev["ignore"] = True
-                changed = True
+    devices = list(_karabiner_devices(cfg))
+    identities = [identity for identity, _ in devices]
+    changed = []
+    for identity, dev in devices:
+        profile_name, ident = identity
+        if (
+            ident.get("vendor_id") == vendor_id
+            and ident.get("product_id") == product_id
+            and dev.get("ignore") is False
+        ):
+            if identities.count(identity) != 1:
+                raise ValueError(f"ambiguous Karabiner device in profile {profile_name!r}")
+            dev["ignore"] = True
+            changed.append(identity)
 
     if not changed:
         yield False
         return
 
     new_bytes = json.dumps(cfg, indent=4).encode("utf-8")
+    recovery = {
+        "original": base64.b64encode(orig_bytes).decode("ascii"),
+        "yielded": base64.b64encode(new_bytes).decode("ascii"),
+        "devices": changed,
+    }
+    _atomic_write_bytes(KARABINER_RECOVERY, json.dumps(recovery).encode("utf-8"))
     _atomic_write_bytes(KARABINER_CFG, new_bytes)
     try:
         yield True
     finally:
-        # Always restore the exact original karabiner.json bytes
-        _atomic_write_bytes(KARABINER_CFG, orig_bytes)
+        _restore_karabiner()
 
 
 def _retry_while_seized(fn: Callable[[], object], timeout: float = 1.5):
@@ -517,6 +567,19 @@ def switch_devices(
     dry_run: bool = False,
 ) -> List[tuple[str, str]]:
     """Switch all matching Logitech Easy-Switch devices to 1-based `channel`."""
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE_DIR / "switch.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("a switch is already running") from exc
+        _restore_karabiner()
+        return _switch_devices(channel, name_filter, dry_run)
+
+
+def _switch_devices(
+    channel: int, name_filter: Optional[str], dry_run: bool
+) -> List[tuple[str, str]]:
     mgr, dev_set, devices = enumerate_devices(name_filter=name_filter)
     outcomes: List[tuple[str, str]] = []
     try:
@@ -545,9 +608,11 @@ def switch_devices(
                                 outcomes.append((d.product, f"error: {exc}"))
                                 continue
                             msg = _retry_while_seized(lambda: _do_switch(d))
-                            outcomes.append((d.product, f"{msg} (via Karabiner yield)"))
+                        outcomes.append((d.product, f"{msg} (via Karabiner yield)"))
                     except Exception as exc2:
                         outcomes.append((d.product, f"error: {exc2}"))
+                        if KARABINER_RECOVERY.exists():
+                            break
                 else:
                     outcomes.append((d.product, f"error: {exc}"))
             except Exception as exc:
@@ -581,15 +646,34 @@ def main() -> int:
         return 0
 
     if cmd == "switch" and len(args) >= 2:
-        channel = int(args[1])
+        try:
+            channel = int(args[1])
+            if channel not in (1, 2, 3):
+                raise ValueError
+        except ValueError:
+            print(f"Channel must be 1, 2, or 3 (got {args[1]!r})", file=sys.stderr)
+            return 1
         dry_run = "--dry-run" in args
         filt = None
         for a in args[2:]:
             if a.startswith("--device="):
                 filt = a.split("=", 1)[1]
-        for prod, msg in switch_devices(channel, name_filter=filt, dry_run=dry_run):
+        try:
+            outcomes = switch_devices(channel, name_filter=filt, dry_run=dry_run)
+        except (OSError, RuntimeError) as exc:
+            print(f"Switch failed: {exc}", file=sys.stderr)
+            return 1
+        if not outcomes:
+            if filt:
+                print(f"No Logitech HID++ BLE devices matching {filt!r} found.")
+            else:
+                print("No Logitech HID++ BLE devices found.")
+            return 1
+        for prod, msg in outcomes:
             print(f"{prod}: {msg}")
-        return 0
+        switched = any(msg.startswith(("switched ->", "[dry-run]")) for _, msg in outcomes)
+        failed = any(msg.startswith("error:") for _, msg in outcomes)
+        return 0 if switched and not failed else 1
 
     print("Usage: logi_hidpp.py [status | switch <1|2|3> [--dry-run] [--device=NAME]]")
     return 1

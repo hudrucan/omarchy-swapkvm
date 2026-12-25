@@ -1,0 +1,20 @@
+#!/bin/sh
+# Move the monitor, mouse and keyboard from this Mac to Omarchy.
+host=${SWAPKVM_HOST:?set SWAPKVM_HOST to the SSH name of the Omarchy machine}
+python=${SWAPKVM_PYTHON:-python3}
+channel=${SWAPKVM_CHANNEL:-2}
+helper=$(cd -- "$(dirname -- "$0")/.." && pwd)/third_party/softkvm/logi_hidpp.py
+
+omarchy() { ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" .config/omarchy/plugins/desk.swapkvm/bin/swapkvm "$1"; }
+
+# Monitor first: if Omarchy is unreachable, mouse and keyboard stay here
+omarchy omarchy || exit 1
+
+# Trust check, not the helper: on a retry, devices that already moved are gone from the Mac
+for try in 1 2 3; do
+  "$python" "$helper" switch "$channel"
+  missing=$(omarchy check) && exit 0
+done
+
+osascript -e "display notification \"Did not move to Omarchy: ${missing:-unknown}\" with title \"Desk switch\""
+exit 1

@@ -54,16 +54,35 @@ o.bind("SUPER + CTRL + SHIFT + M", "Switch desk to Mac",
 
 ### Switch back from the Mac
 
-Enable SSH access to Omarchy, set up the two SoftKVM device actions on the Mac
-for the Omarchy Easy-Switch slot, and have Karabiner run a Mac-side script that
-does these three steps in order:
+Enable key-based SSH access to Omarchy and clone this repo on the Mac. Have
+Karabiner run a small wrapper that sets your host and calls
+[mac/desk-switch](mac/desk-switch):
 
-1. Over SSH, run `~/.config/omarchy/plugins/desk.swapkvm/bin/swapkvm omarchy`.
-2. Use SoftKVM to send the mouse and then the keyboard to Omarchy.
-3. Over SSH, run `~/.config/omarchy/plugins/desk.swapkvm/bin/swapkvm check`.
-   It exits 0 and prints an empty line when all three arrive. Otherwise it
-   exits 1 and prints the missing names, separated by commas and spaces. The
-   monitor is reported as `ViewSonic`, for compatibility with `desk-switch`.
+```sh
+#!/bin/sh
+export SWAPKVM_HOST=omarchy
+exec ~/omarchy-swapkvm/mac/desk-switch
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SWAPKVM_HOST` | required | SSH host name or alias of the Omarchy machine |
+| `SWAPKVM_PYTHON` | `python3` | Python used for the helper (3.9 or newer) |
+| `SWAPKVM_CHANNEL` | `2` | Easy-Switch slot paired with Omarchy |
+
+It moves the monitor over SSH, sends the mouse and keyboard with the
+[bundled SoftKVM helper](third_party/softkvm/logi_hidpp.py), then runs
+`swapkvm check` on Omarchy. It tries up to three times and shows a notification
+naming anything that stayed behind.
+
+`swapkvm check` exits 0 and prints an empty line when all three arrive.
+Otherwise it exits 1 and prints the missing names, separated by commas and
+spaces. The monitor is reported as `ViewSonic`.
+
+The helper exits 0 when at least one matching device switches and none fail.
+A device without ChangeHost is skipped. The helper exits 1 on a switch error
+or when no device switches. `--dry-run` exits 0 if at least one device can
+switch and the probe reports no errors.
 
 The CLI works over SSH even when the Omarchy shell is closed. Use
 `bin/swapkvm status --json` to check the input and connections without switching.
