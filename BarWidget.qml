@@ -143,6 +143,11 @@ Ui.BarWidget {
         elide: Text.ElideRight
       }
 
+      Item {
+        width: column.width
+        height: Style.space(2)
+      }
+
       Ui.Button {
         width: column.width
         bordered: true
