@@ -233,18 +233,21 @@ class SwapKVM:
         raise SwapError("\n".join(details))
 
     def to_omarchy(self):
-        dpms = self.require_enabled() / "dpms"
+        # A sleeping output also reads "disabled", so wake it before judging that.
+        dpms = self.connector_path() / "dpms"
         mode = dpms.read_text().strip()
         if mode in ("Off", "Standby", "Suspend"):
             self.wake_display()
             deadline = time.monotonic() + 3
             while dpms.read_text().strip() != "On" and time.monotonic() < deadline:
                 time.sleep(0.1)
+            self.require_enabled()
             if dpms.read_text().strip() != "On":
                 raise SwapError(f"{self.settings['connector']} did not wake")
             time.sleep(1.5)  # The monitor needs an active signal before switching.
         elif mode != "On":
             raise SwapError(f"{self.settings['connector']}: unexpected DPMS state {mode!r}")
+        self.require_enabled()
         self.set_source("omarchy")
 
     def wake_display(self):
@@ -262,8 +265,8 @@ class SwapKVM:
         require_success(result, "hyprctl DPMS")
 
     def recover_monitor(self):
-        self.require_enabled()
         try:
+            self.require_enabled()
             on_omarchy = self.read_source() == self.sources["omarchy"]
         except SwapError:
             on_omarchy = False

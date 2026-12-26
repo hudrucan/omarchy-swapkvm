@@ -152,6 +152,33 @@ class SimulatedDesk(unittest.TestCase):
         self.assertEqual([args[0] for args in self.commands], ["hyprctl", "ddcutil"])
         self.assertEqual(self.writes(), ["0x11"])
 
+    def sleep_output(self):
+        (self.connector / "enabled").write_text("disabled\n")
+        (self.connector / "dpms").write_text("Off\n")
+
+    def test_wakes_sleeping_output_that_reads_disabled(self):
+        def wake(kvm):
+            (self.connector / "enabled").write_text("enabled\n")
+            (self.connector / "dpms").write_text("On\n")
+
+        with patch.object(cli.SwapKVM, "wake_display", autospec=True, side_effect=wake) as woken:
+            for action, output in (("omarchy", ""), ("check", "\n")):
+                with self.subTest(action=action):
+                    self.monitor = "0x12"
+                    self.commands.clear()
+                    self.sleep_output()
+                    self.assertEqual(self.invoke(action), (0, output, ""))
+                    self.assertEqual(self.writes(), ["0x11"])
+            self.assertEqual(woken.call_count, 2)
+
+    def test_output_that_stays_disabled_after_wake(self):
+        self.sleep_output()
+        with patch.object(cli.SwapKVM, "wake_display"):
+            code, _, stderr = self.invoke("omarchy")
+        self.assertEqual(code, 1)
+        self.assertIn("HDMI-A-1 is disabled", stderr)
+        self.assertEqual(self.writes(), [])
+
     def test_check_legacy_output(self):
         self.assertEqual(self.invoke("check"), (0, "\n", ""))
         self.assertEqual(self.writes(), [])
